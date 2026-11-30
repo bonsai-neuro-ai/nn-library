@@ -26,11 +26,12 @@ Coordinate conventions (factor = `downsample`, 2 by default):
 import math
 import warnings
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Sequence
 
 import numpy as np
-from scipy.ndimage import gaussian_filter
+import scipy.fft as scipy_fft
 from torch.utils.data import Dataset
 
 # Raw Van Hateren images are stored as big-endian uint16 with this shape.
@@ -72,16 +73,27 @@ def gaussian_weights_batch(
             output[t, j] = sum_k W[t, j, k] * native[native_start + k].
     """
     u0s = np.atleast_1d(np.asarray(u0s, dtype=np.float64))
+    T = len(u0s)
     r = gaussian_radius(sigma)
     half = (factor - 1) / 2
     start = int(np.floor(factor * u0s.min() + half)) - r
     stop = int(np.ceil(factor * (u0s.max() + n_out - 1) + half)) + r + 1
-    centers = factor * (u0s[:, None] + np.arange(n_out)[None, :]) + half  # (T, n_out)
-    d = (start + np.arange(stop - start))[None, None, :] - centers[..., None]  # (T, n_out, K)
-    W = np.exp(-(d**2) / (2 * sigma**2))
-    W[np.abs(d) > r] = 0.0
-    W /= W.sum(axis=-1, keepdims=True)
-    return start, W.astype(np.float32)
+
+    # Within a tile, consecutive samples are exactly `factor` native px apart, so they all share
+    # one kernel shifted by an integer. Compute T kernels of L = 2r + 1 taps (instead of T * n_out
+    # dense rows of K taps) and scatter them into place.
+    base = factor * u0s + half  # (T,) native center of sample 0 of each tile
+    lo = np.ceil(base - r).astype(np.int64)  # first native px within radius r of that center
+    L = 2 * r + 1
+    d = lo[:, None] + np.arange(L)[None, :] - base[:, None]  # (T, L), all >= -r
+    g = np.exp(-(d**2) / (2 * sigma**2))
+    g[d > r] = 0.0
+    g /= g.sum(axis=-1, keepdims=True)
+
+    W = np.zeros((T, n_out, stop - start), dtype=np.float32)
+    cols = (lo - start)[:, None, None] + factor * np.arange(n_out)[None, :, None] + np.arange(L)
+    W[np.arange(T)[:, None, None], np.arange(n_out)[None, :, None], cols] = g[:, None, :]
+    return start, W
 
 
 def linear_weights_batch(
@@ -106,11 +118,11 @@ def linear_weights_batch(
     start = int(i0.min())
     K = int(i0.max()) + 2 - start
     T = len(u0s)
-    W = np.zeros((T, n_out, K), dtype=np.float64)
-    t_idx, j_idx = np.meshgrid(np.arange(T), np.arange(n_out), indexing="ij")
+    W = np.zeros((T, n_out, K), dtype=np.float32)
+    t_idx, j_idx = np.arange(T)[:, None], np.arange(n_out)[None, :]
     W[t_idx, j_idx, i0 - start] = 1.0 - frac
     W[t_idx, j_idx, i0 - start + 1] += frac
-    return start, W.astype(np.float32)
+    return start, W
 
 
 def _decimate_axis(padded: np.ndarray, axis: int, pad: int, n_out: int, sigma: float, factor: int):
@@ -122,15 +134,65 @@ def _decimate_axis(padded: np.ndarray, axis: int, pad: int, n_out: int, sigma: f
     along `axis`.
     """
     start, W = gaussian_weights_batch([0.0], 1, sigma, factor)
-    taps = W[0, 0].astype(np.float64)
-    moved = np.moveaxis(padded, axis, 0)
-    out = np.zeros((n_out,) + moved.shape[1:], dtype=np.float64)
+    taps = W[0, 0]
+    x = np.asarray(padded, dtype=np.float32)
+    last = axis in (-1, x.ndim - 1)
+    x = np.moveaxis(x, axis, 0)
+    # Polyphase split: phase p holds native px p, p + factor, ... along the axis, so the input for
+    # tap index i is the run phases[i % factor][i // factor : ... + n_out]. Along the last
+    # (contiguous) axis, strided reads are slow, so each phase is copied once up front; along
+    # other axes the strided views already read whole contiguous rows.
+    phases = [x[p::factor] for p in range(factor)]
+    if last:
+        phases = [np.ascontiguousarray(ph.T).T for ph in phases]
+    out = np.zeros((n_out,) + x.shape[1:], dtype=np.float32)
+    if last:
+        out = np.ascontiguousarray(out.T).T  # match the phases' memory layout
+    tmp = np.empty_like(out)
     for k, w in enumerate(taps):
         if w == 0.0:
             continue
-        i = pad + start + k
-        out += w * moved[i : i + factor * (n_out - 1) + 1 : factor]
+        q, p = divmod(pad + start + k, factor)
+        np.multiply(phases[p][q : q + n_out], w, out=tmp)
+        out += tmp
     return np.moveaxis(out, 0, axis)
+
+
+@lru_cache(maxsize=16)
+def _gaussian_transfer(shape: tuple[int, int], sigma: float, radius: int) -> np.ndarray:
+    """rfft2 of a separable, truncated, normalized Gaussian kernel, zero-phase on a `shape` grid."""
+    k = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
+    k /= k.sum()
+    factors = []
+    for n, fft in zip(shape, (np.fft.fft, np.fft.rfft)):
+        kk = np.zeros(n)
+        kk[: radius + 1] = k[radius:]
+        kk[n - radius :] = k[:radius]
+        factors.append(fft(kk))
+    K = (factors[0][:, None] * factors[1][None, :]).astype(np.complex64)
+    K.flags.writeable = False  # shared between threads via the cache
+    return K
+
+
+def gaussian_filter_fft(images: np.ndarray, sigma: float, truncate: float = 4.0) -> np.ndarray:
+    """Equivalent to `scipy.ndimage.gaussian_filter(img, sigma, mode="reflect", truncate=...)`
+    applied to each image in a (..., H, W) float32 stack, but via FFT.
+
+    The cost does not depend on sigma, so for LCN windows of a few px and up this is several
+    times faster than direct convolution. Results agree with scipy to float32 precision.
+    """
+    images = np.asarray(images, dtype=np.float32)
+    radius = int(truncate * float(sigma) + 0.5)  # scipy's truncation radius
+    lead = [(0, 0)] * (images.ndim - 2)
+    padded = np.pad(images, lead + [(radius, radius)] * 2, mode="symmetric")
+    H, W = images.shape[-2:]
+    # Padding by the kernel radius means the circular convolution never wraps into the output.
+    shape = tuple(scipy_fft.next_fast_len(n, real=True) for n in padded.shape[-2:])
+    K = _gaussian_transfer(shape, float(sigma), radius)
+    F = scipy_fft.rfft2(padded, s=shape)
+    F *= K
+    out = scipy_fft.irfft2(F, s=shape)
+    return np.ascontiguousarray(out[..., radius : radius + H, radius : radius + W])
 
 
 @dataclass
@@ -368,12 +430,14 @@ class VanHateren(Dataset):
 
     def load_native(self, index: int) -> np.ndarray:
         """Read raw image `index` as a float32 (1024, 1536) array, scaled so values are ~[0, 1]."""
-        with open(self.filenames[index], "rb") as fin:
-            img = np.frombuffer(fin.read(), dtype="uint16").byteswap().reshape(NATIVE_SHAPE)
+        # Big-endian uint16; astype does the byte swap and float conversion in one pass.
+        img = np.fromfile(self.filenames[index], dtype=">u2").reshape(NATIVE_SHAPE)
+        img = img.astype(np.float32)
         # original paper + dataset github say the 'effective' bit depth is 12, so we divide
         # by 2^12 here with the understanding that this only 'effectively' or 'mostly' puts
         # values in the [0, 1] range.
-        return img.astype(np.float32) / 4095.0
+        img /= np.float32(4095.0)
+        return img
 
     def prepare_native(self, native: np.ndarray) -> PreparedImage:
         """Preprocess a native-resolution float image (any 2-D array) with this dataset's settings.
@@ -396,20 +460,21 @@ class VanHateren(Dataset):
         pad = gaussian_radius(sigma)
         padded = np.pad(native, pad, mode="symmetric")
 
-        # Integer-grid blur via the fast strided path: rows, then columns.
+        # Integer-grid blur via the fast strided path: rows, then columns (all float32).
         blurred = _decimate_axis(padded, 0, pad, H_out, sigma, f)
-        blurred = _decimate_axis(blurred, 1, pad, W_out, sigma, f).astype(np.float32)
+        blurred = _decimate_axis(blurred, 1, pad, W_out, sigma, f)
 
         local_mean = local_std = None
         if self.window is not None:
-            # Same LCN as before, but on the anti-aliased image
-            lcn_sigma = self.window / 2
-            b64 = blurred.astype(np.float64)
-            m = gaussian_filter(b64, sigma=lcn_sigma, mode="reflect")
-            sq = gaussian_filter(b64**2, sigma=lcn_sigma, mode="reflect")
-            var = np.clip(sq - m**2, self.zscore_epsilon, None)
-            local_mean = m.astype(np.float32)
-            local_std = np.sqrt(var).astype(np.float32)
+            # Same LCN as before, but on the anti-aliased image, in float32. Variance is
+            # shift-invariant, so subtract the global mean first: this keeps E[x²] - E[x]² from
+            # cancelling catastrophically in float32.
+            c = np.float32(blurred.mean())
+            centered = blurred - c
+            m, sq = gaussian_filter_fft(np.stack([centered, centered * centered]), self.window / 2)
+            var = np.maximum(sq - m * m, np.float32(self.zscore_epsilon))
+            local_mean = m + c
+            local_std = np.sqrt(var)
 
         return PreparedImage(
             native_padded=padded,

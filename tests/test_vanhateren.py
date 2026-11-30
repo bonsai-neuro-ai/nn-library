@@ -15,6 +15,7 @@ from scipy.ndimage import correlate1d, gaussian_filter, map_coordinates
 from nn_lib.datasets.vanhateren import (
     NATIVE_SHAPE,
     VanHateren,
+    gaussian_filter_fft,
     gaussian_weights_batch,
     linear_weights_batch,
 )
@@ -49,6 +50,21 @@ def reference_blur(native: np.ndarray, sigma: float) -> np.ndarray:
     return out[::2, ::2]
 
 
+def reference_gaussian_weights(u0s, n_out, sigma, factor=2):
+    """Dense float64 reference for gaussian_weights_batch (its original implementation)."""
+    u0s = np.atleast_1d(np.asarray(u0s, dtype=np.float64))
+    r = int(np.ceil(4 * sigma))
+    half = (factor - 1) / 2
+    start = int(np.floor(factor * u0s.min() + half)) - r
+    stop = int(np.ceil(factor * (u0s.max() + n_out - 1) + half)) + r + 1
+    centers = factor * (u0s[:, None] + np.arange(n_out)[None, :]) + half
+    d = (start + np.arange(stop - start))[None, None, :] - centers[..., None]
+    W = np.exp(-(d**2) / (2 * sigma**2))
+    W[np.abs(d) > r] = 0.0
+    W /= W.sum(axis=-1, keepdims=True)
+    return start, W
+
+
 def reference_lcn(img: np.ndarray, window: float, eps: float, clip) -> np.ndarray:
     """The original VanHateren LCN + clip code, verbatim."""
     local_mean = gaussian_filter(img, sigma=window / 2, mode="reflect")
@@ -80,6 +96,33 @@ class TestVanHaterenResampling(unittest.TestCase):
             np.testing.assert_allclose(W.sum(-1), 1.0, atol=1e-6)
             _, L = linear_weights_batch(u0s, 11, 40)
             np.testing.assert_allclose(L.sum(-1), 1.0, atol=1e-6)
+
+    def test_gaussian_weights_match_dense_reference(self):
+        for sigma in [0.6, 1.0, 1.27, 2.3]:
+            for factor in [1, 2, 3]:
+                u0s = np.concatenate([self.rng.uniform(3, 9, size=10), [4.0, 4.25, 4.5]])
+                start, W = gaussian_weights_batch(u0s, 7, sigma, factor)
+                ref_start, ref_W = reference_gaussian_weights(u0s, 7, sigma, factor)
+                self.assertEqual(start, ref_start)
+                self.assertEqual(W.dtype, np.float32)
+                np.testing.assert_allclose(W, ref_W, atol=1e-6)
+
+    def test_gaussian_filter_fft_matches_scipy(self):
+        # includes a kernel radius larger than the image, and a leading batch axis
+        for shape, sigma in [((40, 57), 0.7), ((96, 130), 4.0), ((20, 30), 8.0), ((3, 32, 24), 2.5)]:
+            x = self.rng.random(shape).astype(np.float32)
+            sig = (0,) * (x.ndim - 2) + (sigma, sigma)
+            ref = gaussian_filter(x.astype(np.float64), sig, mode="reflect")
+            out = gaussian_filter_fft(x, sigma)
+            self.assertEqual(out.dtype, np.float32)
+            np.testing.assert_allclose(out, ref, atol=1e-6)
+
+    def test_prepared_arrays_are_float32(self):
+        ds = make_dataset(self.tmpdir, local_contrast_window=4)
+        p = ds.prepare_native(self.noise.astype(np.float64))
+        for a in (p.native_padded, p.blurred, p.local_mean, p.local_std, p.image()):
+            self.assertEqual(a.dtype, np.float32)
+        self.assertEqual(p.sample_frames([1.3, 1.5], [2.0, 2.1], 5, 6).dtype, np.float32)
 
     def test_linear_weights_match_map_coordinates(self):
         field = self.rng.standard_normal((30, 40)).astype(np.float32)
