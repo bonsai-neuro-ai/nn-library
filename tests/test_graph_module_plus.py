@@ -1,3 +1,5 @@
+from typing import Optional
+
 import unittest
 from copy import deepcopy
 from warnings import catch_warnings
@@ -93,6 +95,38 @@ class DummyModuleWithDictOutput(nn.Module):
     def forward(self, x):
         out1 = self.linear1(x)
         return {"out": out1}
+
+class ShapeCheckedNet(nn.Module):
+    """A net that validates its input, like a vision transformer does.
+
+    The assertion consumes x and produces nothing, so the branch from x to the
+    assert has users but no path to the output.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nn.Linear(8, 8)
+        self.fc2 = nn.Linear(8, 4)
+
+    def forward(self, x):
+        torch._assert(x.shape[1] == 8, "expected width 8")
+        return self.fc2(self.fc1(x) + x)
+
+class OptionalArgsNet(nn.Module):
+    """A net whose forward takes optional arguments, as timm transformers do.
+
+    Traced, this records three placeholders whose defaults disagree, which is
+    what the shared-input merge used to refuse. The optional arguments are used
+    arithmetically so that they survive as real inputs, and their defaults are
+    the identity so that calling with the image alone is unchanged.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(8, 8)
+
+    def forward(self, x: torch.Tensor, bias: float = 0.0, scale: float = 1.0):
+        return self.fc(x) * scale + bias
 
 
 class TestGraphModulePlus(ModuleTestCase):
@@ -562,6 +596,85 @@ class TestGraphModulePlus(ModuleTestCase):
         self.assertIn(noop_node, self.gm.graph.nodes)
         self.assertEqual(noop_node.args[0].name, "add_4")
         self.assertGreater(len(list(noop_node.users)), 0)
+    
+    def test_extract_subgraph_drops_unreachable_inputs(self):
+        """A half cut from the middle should take only the activation.
+
+        A traced model may compute something it never uses, such as a shape
+        check. That branch keeps the original input alive even after the input
+        has been moved to a mid-graph node, leaving the extracted half with a
+        parameter it does not need.
+        """
+        whole = GraphModulePlus.new_from_trace(ShapeCheckedNet().eval()).eval()
+        cut = "add"
+
+        self.assertIn(cut, [node.name for node in whole.graph.nodes])
+
+        upper = GraphModulePlus.new_from_copy(whole).extract_subgraph(output=cut).eval()
+        lower = (
+            GraphModulePlus.new_from_copy(whole)
+            .extract_subgraph(inputs=[cut], drop_unused_inputs=True)
+            .eval()
+        )
+
+        self.assertEqual([node.name for node in lower.graph.nodes if node.op == "placeholder"], [cut])
+
+        x = torch.randn(2, 8)
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(whole(x), lower(upper(x)), atol=1e-5))
+    
+    def test_merge_keeps_inputs_that_cannot_be_shared(self):
+        """Merging a model whose forward takes optional arguments should succeed.
+
+        Placeholders that came from the same argument are one input and merge.
+        Placeholders from different arguments are not, and are carried through
+        as separate inputs rather than refused.
+        """
+        net = OptionalArgsNet().eval()
+        merged = GraphModulePlus.new_from_merge(
+            {"a": net}, rewire_inputs={}, share_inputs_by_position=True
+        ).eval()
+
+        names = [node.name for node in merged.graph.nodes if node.op == "placeholder"]
+        self.assertEqual(names, ["x", "bias", "scale"])
+
+        x = torch.randn(2, 8)
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(net(x), merged(x), atol=1e-5))
+
+    def test_merge_of_single_input_models_is_unchanged(self):
+        """A model with one argument still merges to a single input named x."""
+        net = nn.Sequential(nn.Linear(8, 8), nn.ReLU()).eval()
+        merged = GraphModulePlus.new_from_merge(
+            {"a": net}, rewire_inputs={}, share_inputs_by_position=True
+        ).eval()
+
+        names = [node.name for node in merged.graph.nodes if node.op == "placeholder"]
+        self.assertEqual(names, ["x"])
+
+        x = torch.randn(2, 8)
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(net(x), merged(x), atol=1e-5))
+    
+    def test_extract_subgraph_orders_inputs_so_the_forward_compiles(self):
+        """A new input must be placed ahead of any parameter that has a default.
+
+        extract_subgraph turns a mid-graph node into a placeholder, inserting it
+        where that node sat, which is after the model's own placeholders. When
+        the model's forward takes optional arguments, the regenerated forward
+        then has a parameter without a default following ones that have
+        defaults, which is a syntax error.
+        """
+        net = OptionalArgsNet().eval()
+        gm = GraphModulePlus.new_from_trace(net).eval()
+        cut = "mul"
+
+        self.assertIn(cut, [node.name for node in gm.graph.nodes])
+
+        lower = GraphModulePlus.new_from_copy(gm).extract_subgraph(inputs=[cut]).eval()
+
+        names = [node.name for node in lower.graph.nodes if node.op == "placeholder"]
+        self.assertEqual(names[0], cut)
 
 
 if __name__ == "__main__":
