@@ -611,7 +611,11 @@ class TestGraphModulePlus(ModuleTestCase):
         self.assertIn(cut, [node.name for node in whole.graph.nodes])
 
         upper = GraphModulePlus.new_from_copy(whole).extract_subgraph(output=cut).eval()
-        lower = GraphModulePlus.new_from_copy(whole).extract_subgraph(inputs=[cut]).eval()
+        lower = (
+            GraphModulePlus.new_from_copy(whole)
+            .extract_subgraph(inputs=[cut], drop_unused_inputs=True)
+            .eval()
+        )
 
         self.assertEqual([node.name for node in lower.graph.nodes if node.op == "placeholder"], [cut])
 

@@ -187,7 +187,10 @@ class GraphModulePlus(GraphModule):
         return new_module
 
     def extract_subgraph(
-        self, inputs: Optional[list[str | Node]] = None, output: Optional[str | Node] = None
+        self,
+        inputs: Optional[list[str | Node]] = None,
+        output: Optional[str | Node] = None,
+        drop_unused_inputs: bool = False,
     ) -> Self:
         """Extract a subgraph by specifying the input and output nodes. Optionally leave the
         inputs and output unspecified to have them default to the inputs and output of the original
@@ -199,14 +202,19 @@ class GraphModulePlus(GraphModule):
             with frozen(module.extract_subgraph(...)):
                 ...
 
-        to freeze some subset of the original model."""
+        to freeze some subset of the original model.
+
+        With drop_unused_inputs=True, every node with no path to the output is erased (see
+        prune_to_output), so the subgraph takes no input it does not use, such as one that only
+        feeds a shape check."""
         if inputs is None:
             inputs = self.inputs
         if output is None:
             output = self.output_value
         new_module = GraphModulePlus.new_from_copy(self, name="Sub" + self.__class__.__name__)
         new_module.set_inputs_and_output(inputs, output)
-        new_module.prune_to_output()
+        if drop_unused_inputs:
+            new_module.prune_to_output()
         new_module.recompile()
         new_module.delete_all_unused_submodules()
         return new_module
