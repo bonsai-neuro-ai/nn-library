@@ -54,6 +54,7 @@ class GraphModulePlus(GraphModule):
         rewire_inputs: dict[str, str | Iterable[str]],
         auto_trace: bool = True,
         share_inputs: bool = True,
+        share_inputs_by_position: bool = False,
     ) -> Self:
         """Create a new GraphModulePlus by merging a set of modules together.
 
@@ -71,6 +72,10 @@ class GraphModulePlus(GraphModule):
         :param share_inputs: if True, the 'placeholder' nodes will all be replaced with a single
             shared 'x' input node. If False, each module will retain its own (prefixed) input node.
             This is overridden by any rewiring specified in 'rewire_inputs'.
+        :param share_inputs_by_position: only used when share_inputs is True. If True, inputs are
+            shared by position: the first argument of every module becomes one input named 'x',
+            the second of every module the next, and so on, so modules whose forward takes
+            optional arguments can be merged. Inputs without defaults come first.
         """
 
         new_graph = Graph()
@@ -117,7 +122,7 @@ class GraphModulePlus(GraphModule):
         # multiple modules together. If share_inputs=False, we'll keep the original input nodes with
         # their prefixes, which means the user will have to specify the prefixed input node names
         # when rewiring.
-        if share_inputs:
+        if share_inputs and share_inputs_by_position:
             # Group placeholders by position. The first argument of every module is one
             # input, the second of every module the next, and so on. Position is what makes
             # two arguments the same input; the names are whatever each author happened to
@@ -165,6 +170,16 @@ class GraphModulePlus(GraphModule):
                     previous = new_graph.placeholder(name, type_expr, default_value)
                 for node in group:
                     node.replace_all_uses_with(previous)
+                    new_graph.erase_node(node)
+        elif share_inputs:
+            existing_inputs = [node for node in new_graph.nodes if node.op == "placeholder"]
+            with new_graph.inserting_before():
+                shared_input_node = new_graph.placeholder(
+                    "x", *validate_common_placeholder_attrs(existing_inputs)
+                )
+            for node in existing_inputs:
+                if node.op == "placeholder":
+                    node.replace_all_uses_with(shared_input_node)
                     new_graph.erase_node(node)
 
         # Create the new GraphModulePlus object, taking attributes from the modules dict; nodes with

@@ -631,7 +631,9 @@ class TestGraphModulePlus(ModuleTestCase):
         as separate inputs rather than refused.
         """
         net = OptionalArgsNet().eval()
-        merged = GraphModulePlus.new_from_merge({"a": net}, rewire_inputs={}).eval()
+        merged = GraphModulePlus.new_from_merge(
+            {"a": net}, rewire_inputs={}, share_inputs_by_position=True
+        ).eval()
 
         names = [node.name for node in merged.graph.nodes if node.op == "placeholder"]
         self.assertEqual(names, ["x", "bias", "scale"])
@@ -643,7 +645,9 @@ class TestGraphModulePlus(ModuleTestCase):
     def test_merge_of_single_input_models_is_unchanged(self):
         """A model with one argument still merges to a single input named x."""
         net = nn.Sequential(nn.Linear(8, 8), nn.ReLU()).eval()
-        merged = GraphModulePlus.new_from_merge({"a": net}, rewire_inputs={}).eval()
+        merged = GraphModulePlus.new_from_merge(
+            {"a": net}, rewire_inputs={}, share_inputs_by_position=True
+        ).eval()
 
         names = [node.name for node in merged.graph.nodes if node.op == "placeholder"]
         self.assertEqual(names, ["x"])
