@@ -1,5 +1,5 @@
 from typing import Iterable, List, Optional, Any, assert_never, Self, Callable
-
+import inspect
 import pydot
 import torch
 from torch import nn
@@ -54,6 +54,7 @@ class GraphModulePlus(GraphModule):
         rewire_inputs: dict[str, str | Iterable[str]],
         auto_trace: bool = True,
         share_inputs: bool = True,
+        share_inputs_by_position: bool = False,
     ) -> Self:
         """Create a new GraphModulePlus by merging a set of modules together.
 
@@ -71,6 +72,10 @@ class GraphModulePlus(GraphModule):
         :param share_inputs: if True, the 'placeholder' nodes will all be replaced with a single
             shared 'x' input node. If False, each module will retain its own (prefixed) input node.
             This is overridden by any rewiring specified in 'rewire_inputs'.
+        :param share_inputs_by_position: only used when share_inputs is True. If True, inputs are
+            shared by position: the first argument of every module becomes one input named 'x',
+            the second of every module the next, and so on, so modules whose forward takes
+            optional arguments can be merged. Inputs without defaults come first.
         """
 
         new_graph = Graph()
@@ -80,6 +85,7 @@ class GraphModulePlus(GraphModule):
         # By default, the output of the new module will be the output of the last module in the
         # dict. If this is not the desired behavior, the output can be set manually after.
         new_output_value_node = None
+        inputs_per_module: list[list[Node]] = []
         for name, module in modules.items():
             if auto_trace:
                 module = GraphModulePlus.new_from_trace(module)
@@ -89,8 +95,16 @@ class GraphModulePlus(GraphModule):
                     # If we're merging a GraphModule, copy it by copying the underlying graph
                     # after adding a prefix to all nodes. The prefix is required so that the
                     # nodes' args and targets point to attributes of the root dict.
+                    prefixed_graph = prefix_all_nodes(module.graph, name)
                     new_output_value_node = new_graph.graph_copy(
-                        prefix_all_nodes(module.graph, name), val_map=new_node_lookup
+                        prefixed_graph, val_map=new_node_lookup
+                    )
+                    inputs_per_module.append(
+                        [
+                            new_node_lookup[node]
+                            for node in prefixed_graph.nodes
+                            if node.op == "placeholder"
+                        ]
                     )
                 case nn.Module():
                     # We should only get here if auto_trace=False and module was a plain-old
@@ -99,6 +113,7 @@ class GraphModulePlus(GraphModule):
                     with new_graph.inserting_after():
                         new_node = new_graph.call_module(name, args=(), kwargs={})
                     new_output_value_node = new_node
+                    inputs_per_module.append([])
                 case _:
                     assert_never(module)
 
@@ -107,7 +122,56 @@ class GraphModulePlus(GraphModule):
         # multiple modules together. If share_inputs=False, we'll keep the original input nodes with
         # their prefixes, which means the user will have to specify the prefixed input node names
         # when rewiring.
-        if share_inputs:
+        if share_inputs and share_inputs_by_position:
+            # Group placeholders by position. The first argument of every module is one
+            # input, the second of every module the next, and so on. Position is what makes
+            # two arguments the same input; the names are whatever each author happened to
+            # pick, and nn.Sequential calling its argument "input" while another module
+            # calls it "x" does not make them different inputs.
+            width = max((len(inputs) for inputs in inputs_per_module), default=0)
+            groups = [
+                [inputs[index] for inputs in inputs_per_module if index < len(inputs)]
+                for index in range(width)
+            ] or [[]]
+
+            # The first input keeps the name "x", as before, so nothing that refers to it
+            # by name changes. Later ones take the name they had in the module they came
+            # from, with the prefix removed.
+            prefixes = tuple(f"{name}_" for name in modules)
+
+            def unprefixed(node: Node, fallback: str) -> str:
+                """Recover the name a placeholder had before the merge prefixed it."""
+                for prefix in prefixes:
+                    if node.name.startswith(prefix):
+                        return node.name[len(prefix) :]
+                return fallback
+
+            named = [
+                ("x" if index == 0 else unprefixed(group[0], f"input_{index}"), group)
+                for index, group in enumerate(groups)
+            ]
+
+            # A parameter without a default cannot follow one that has a default, and fx
+            # orders parameters by their position in the graph, so the placeholders without
+            # defaults have to be created first.
+            resolved = [
+                (name, *validate_common_placeholder_attrs(group), group) for name, group in named
+            ]
+            resolved.sort(key=lambda item: item[2] is not inspect.Signature.empty)
+
+            previous = None
+            for name, type_expr, default_value, group in resolved:
+                insertion = (
+                    new_graph.inserting_before()
+                    if previous is None
+                    else new_graph.inserting_after(previous)
+                )
+                with insertion:
+                    previous = new_graph.placeholder(name, type_expr, default_value)
+                for node in group:
+                    node.replace_all_uses_with(previous)
+                    new_graph.erase_node(node)
+        elif share_inputs:
             existing_inputs = [node for node in new_graph.nodes if node.op == "placeholder"]
             with new_graph.inserting_before():
                 shared_input_node = new_graph.placeholder(
@@ -138,7 +202,10 @@ class GraphModulePlus(GraphModule):
         return new_module
 
     def extract_subgraph(
-        self, inputs: Optional[list[str | Node]] = None, output: Optional[str | Node] = None
+        self,
+        inputs: Optional[list[str | Node]] = None,
+        output: Optional[str | Node] = None,
+        drop_unused_inputs: bool = False,
     ) -> Self:
         """Extract a subgraph by specifying the input and output nodes. Optionally leave the
         inputs and output unspecified to have them default to the inputs and output of the original
@@ -150,13 +217,19 @@ class GraphModulePlus(GraphModule):
             with frozen(module.extract_subgraph(...)):
                 ...
 
-        to freeze some subset of the original model."""
+        to freeze some subset of the original model.
+
+        With drop_unused_inputs=True, every node with no path to the output is erased (see
+        prune_to_output), so the subgraph takes no input it does not use, such as one that only
+        feeds a shape check."""
         if inputs is None:
             inputs = self.inputs
         if output is None:
             output = self.output_value
         new_module = GraphModulePlus.new_from_copy(self, name="Sub" + self.__class__.__name__)
         new_module.set_inputs_and_output(inputs, output)
+        if drop_unused_inputs:
+            new_module.prune_to_output()
         new_module.recompile()
         new_module.delete_all_unused_submodules()
         return new_module
@@ -367,6 +440,40 @@ class GraphModulePlus(GraphModule):
 
         return self
 
+    def prune_to_output(self) -> Self:
+        """Erase every node with no path to the output.
+
+        eliminate_dead() removes nodes with no users, which is not the same
+        thing. A node can have users and still be unreachable from the output,
+        which happens when a traced model computes something it does not use,
+        such as a shape check. Those branches survive eliminate_dead(), and any
+        placeholder feeding one survives with them, leaving an extracted
+        subgraph with inputs it does not need.
+
+        Walks back from the output node, collects everything reachable, and
+        erases the rest in reverse topological order so that no node is removed
+        before its users.
+        """
+        output = next(node for node in self.graph.nodes if node.op == "output")
+
+        reachable, stack = {output}, [output]
+        while stack:
+            node = stack.pop()
+            for parent in node.all_input_nodes:
+                if parent not in reachable:
+                    reachable.add(parent)
+                    stack.append(parent)
+
+        for node in reversed(list(self.graph.nodes)):
+            if node not in reachable:
+                self.graph.erase_node(node)
+
+        self.graph.lint()
+        self.recompile()
+        self.delete_all_unused_submodules()
+
+        return self
+
     def _clean_up_and_recompile(self):
         # The purpose of 'eliminate_dead' is to remove Nodes from the Graph that have no path to
         # any output node.
@@ -400,6 +507,25 @@ class GraphModulePlus(GraphModule):
                         new_placeholder.name = node.name
                     dont_remove.append(new_placeholder)
 
+        # fx orders a regenerated forward's parameters by the position of their placeholders in
+        # the graph, and Python does not allow a parameter without a default to follow one that
+        # has a default. A placeholder created above is inserted where the node it replaced sat,
+        # which is after any placeholders the model already had, so a model whose forward takes
+        # optional arguments regenerates a forward that does not compile. Move the placeholders
+        # without defaults to the front, which is always safe because a placeholder has no
+        # inputs of its own and so cannot be moved above anything it depends on.
+        placeholders = [node for node in self.graph.nodes if node.op == "placeholder"]
+        required = [node for node in placeholders if not node.args]
+        if required != placeholders[: len(required)]:
+            anchor = None
+            for node in required:
+                if anchor is None:
+                    first = next(iter(self.graph.nodes))
+                    if node is not first:
+                        first.prepend(node)
+                else:
+                    anchor.append(node)
+                anchor = node
         self._clean_up_and_recompile()
 
         return self
