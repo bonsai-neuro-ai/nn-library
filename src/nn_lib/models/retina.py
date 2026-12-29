@@ -1,34 +1,46 @@
-"""Retina/LGN-style image preprocessing: Gaussian anti-aliasing, support for sub-pixel sampling,
-and local contrast normalization (LCN), applied to any image.
+"""Retina/LGN-style image preprocessing: Gaussian anti-aliasing, support for
+sub-pixel sampling, and local contrast normalization (LCN), applied to any image.
 
-`Retina` holds the front-end settings; `Retina.prepare(native)` returns a `PreparedImage` that can
-be sampled on the integer output grid (`image()`) or at sub-pixel positions, e.g. along an
-eye-movement trajectory (`sample` / `sample_frames`). Gaze positions are inputs, not
-settings, so the same retina can view any image along any trajectory.
+`Retina` is the interface between images, which have some resolution in pixels per
+degree of visual angle, and models, which operate on pixels. It is defined by its
+*output* resolution, and is told the resolution of each image it is given,
+so one output px covers the same visual angle whatever the source of the image.
+Everything downstream of the `Retina` can work in output px.
 
-Pipeline (per image):
+`Retina.prepare(image, px_per_degree)` returns a `PreparedImage` that can be sampled
+on the integer output grid (`image()`) or at sub-pixel positions, e.g. along an
+eye-movement trajectory (`sample` / `sample_frames`). Gaze positions are inputs,
+not settings, so the same retina can view any image along any trajectory.
 
-    native float image (1 arcmin/px for Van Hateren)
-    → Gaussian anti-aliasing blur (σ in native px) + ×`downsample` decimation  # "output" grid
+Pipeline (per image), where factor = input px per degree / output px per degree:
+
+    float image at its own resolution (60 px/deg for Van Hateren)
+    → Gaussian anti-aliasing blur (σ in output px) + ×factor downsampling  # "output" grid
     → optional local contrast normalization (LCN) with smooth local mean/std fields
     → optional clipping
     → crop `crop_border` output px from each side
 
-Some care was taken here to ensure that image statistics are not subpixel position-dependent.
-Specifically, the anti-aliasing Gaussian blur doubles as the interpolator: an output sample at any
-fractional position is the Gaussian-weighted sum of native pixels around that position's center.
-This means there is no separate interpolation step, and the effective blur size does not depend on
-the sub-pixel offset (unlike bilinear interpolation, which low-passes by an offset-dependent amount)
+The factor may be any real number >= 1.
 
-Coordinate conventions (factor = `downsample`, 2 by default):
+Some care was taken here to ensure that image statistics are not subpixel
+position-dependent. Specifically, the anti-aliasing Gaussian blur doubles as the
+interpolator: an output sample at any fractional position is the Gaussian-weighted
+sum of input pixels around that position's center. This means there is no separate
+interpolation step, and the effective blur size does not depend on the sub-pixel
+offset (unlike bilinear interpolation, which low-passes by an offset-dependent amount)
 
-* Native pixel n has its center at native coordinate n.
-* Uncropped output pixel u has its center at native coordinate `factor * u + (factor - 1) / 2`
-  (for factor 2: output u sits between native 2u and 2u+1, as with a 2×2 box average).
+Coordinate conventions:
+* Input pixel n has its center at input coordinate n.
+* Uncropped output pixel u has its center at input coordinate `factor * u + (factor - 1) / 2`,
+  which aligns the top-left *edges* of the two grids (for factor 2: output u sits between
+  input 2u and 2u+1, as with a 2×2 box average).
+* If the image size is not a multiple of the factor, the output grid stops short of the
+  bottom/right edge, so the center of the output grid is not the center of the image. Use
+  `PreparedImage.to_output` to convert positions, such as gaze, from input px.
 * All *public* sampling coordinates are in the **cropped output frame**: index i of the array
   returned by `PreparedImage.image()` is uncropped output pixel u = i + crop_border. Fractional
   values are allowed; shifting a tile by δ output px moves every sample center by factor·δ
-  native px.
+  input px.
 """
 
 import math
@@ -40,40 +52,40 @@ from typing import Sequence
 import numpy as np
 import scipy.fft as scipy_fft
 
-# Below this σ (in native px), the truncated + renormalized Gaussian no longer has an
+# Below this σ (in input px), the truncated + renormalized Gaussian no longer has an
 # offset-independent frequency response to within ~1e-3, so sub-pixel sampling is not "exact".
 MIN_RECOMMENDED_SIGMA = 0.85
 
 
 def gaussian_radius(sigma: float) -> int:
-    """Truncation radius (in native px) of the anti-aliasing Gaussian: ceil(4σ)."""
+    """Truncation radius (in input px) of the anti-aliasing Gaussian: ceil(4σ)."""
     return int(math.ceil(4 * sigma))
 
 
 def gaussian_weights_batch(
-    u0s: Sequence[float] | np.ndarray, n_out: int, sigma: float, factor: int = 2
+    u0s: Sequence[float] | np.ndarray, n_out: int, sigma: float, factor: float
 ) -> tuple[int, np.ndarray]:
     """1-D anti-aliasing + resampling weights for a batch of tiles.
 
-    For each tile t, output samples are at (uncropped) output coordinates u0s[t] + 0..n_out-1.
-    Sample j of tile t takes a Gaussian-weighted average of native pixels around its center
-    factor * (u0s[t] + j) + (factor - 1) / 2. The Gaussian is truncated at radius ceil(4σ) and each
-    row of weights is normalized to sum to 1.
+    For each tile t, output samples are at (uncropped) output coordinates u0s[t] +
+    0..n_out-1. Sample j of tile t takes a Gaussian-weighted average of input pixels
+    around its center factor * (u0s[t] + j) + (factor - 1) / 2. The Gaussian is
+    truncated at radius ceil(4σ) and each row of weights is normalized to sum to 1.
 
-    All tiles share one window of native pixels, so the weights for the whole batch can be
-    applied to a single native slice with a batched matmul.
+    All tiles share one window of input pixels, so the weights for the whole batch
+    can be applied to a single input slice with a batched matmul.
 
     Args:
         u0s: (T,) output coordinates (floats) of the first sample of each tile.
         n_out: number of output samples per tile.
-        sigma: Gaussian standard deviation in native pixels.
-        factor: downsampling factor from native to output pixels.
+        sigma: Gaussian standard deviation in input pixels.
+        factor: input pixels per output pixel; any real number >= 1.
 
     Returns:
-        native_start: native index of the first pixel in the shared window (may be negative or
+        start: input index of the first pixel in the shared window (may be negative or
             run past the image; callers must check bounds).
         W: float32 array of shape (T, n_out, K) where K is the window length, such that
-            output[t, j] = sum_k W[t, j, k] * native[native_start + k].
+            output[t, j] = sum_k W[t, j, k] * input[start + k].
     """
     u0s = np.atleast_1d(np.asarray(u0s, dtype=np.float64))
     T = len(u0s)
@@ -82,20 +94,24 @@ def gaussian_weights_batch(
     start = int(np.floor(factor * u0s.min() + half)) - r
     stop = int(np.ceil(factor * (u0s.max() + n_out - 1) + half)) + r + 1
 
-    # Within a tile, consecutive samples are exactly `factor` native px apart, so they all share
-    # one kernel shifted by an integer. Compute T kernels of L = 2r + 1 taps (instead of T * n_out
-    # dense rows of K taps) and scatter them into place.
-    base = factor * u0s + half  # (T,) native center of sample 0 of each tile
-    lo = np.ceil(base - r).astype(np.int64)  # first native px within radius r of that center
-    L = 2 * r + 1
-    d = lo[:, None] + np.arange(L)[None, :] - base[:, None]  # (T, L), all >= -r
+    # With an integer factor, the samples of a tile are a whole number of input px
+    # apart, so they all share the kernel of sample 0, shifted. Otherwise each sample
+    # has its own sub-pixel phase and needs its own kernel. Either way, compute
+    # kernels of L = 2r + 1 taps (instead of dense rows of K taps) and scatter them
+    # into place.
+    j = np.arange(n_out)
+    shared = float(factor).is_integer()
+    base = factor * (u0s[:, None] + (j[:1] if shared else j)) + half  # (T, 1 or n_out) centers
+    lo = np.ceil(base - r).astype(np.int64)  # first input px within radius r of each center
+    taps = np.arange(2 * r + 1)
+    d = lo[..., None] + taps - base[..., None]  # (T, 1 or n_out, L), all >= -r
     g = np.exp(-(d**2) / (2 * sigma**2))
     g[d > r] = 0.0
     g /= g.sum(axis=-1, keepdims=True)
 
+    first = lo + int(factor) * j if shared else lo  # (T, n_out)
     W = np.zeros((T, n_out, stop - start), dtype=np.float32)
-    cols = (lo - start)[:, None, None] + factor * np.arange(n_out)[None, :, None] + np.arange(L)
-    W[np.arange(T)[:, None, None], np.arange(n_out)[None, :, None], cols] = g[:, None, :]
+    W[np.arange(T)[:, None, None], j[:, None], (first - start)[..., None] + taps] = g
     return start, W
 
 
@@ -129,19 +145,20 @@ def linear_weights_batch(
 
 
 def _decimate_axis(padded: np.ndarray, axis: int, pad: int, n_out: int, sigma: float, factor: int):
-    """Blur + decimate one axis on the integer output grid (fast strided path).
+    """Blur + decimate one axis on the integer output grid (fast path for integer
+    factors).
 
-    Every integer-grid output sample uses the same kernel, so this is a strided 1-D correlation
-    rather than a dense matmul. `padded` is the native image padded by `pad` px on both sides
-    of `axis`. Mathematically identical to `gaussian_weights_batch([0], n_out, ...)` applied
-    along `axis`.
+    Every integer-grid output sample uses the same kernel, so this is a strided 1-D
+    correlation rather than a dense matmul. `padded` is the input image padded by
+    `pad` px on both sides of `axis`. Mathematically identical to
+    `gaussian_weights_batch([0], n_out, ...)` applied along `axis`.
     """
     start, W = gaussian_weights_batch([0.0], 1, sigma, factor)
     taps = W[0, 0]
     x = np.asarray(padded, dtype=np.float32)
     last = axis in (-1, x.ndim - 1)
     x = np.moveaxis(x, axis, 0)
-    # Polyphase split: phase p holds native px p, p + factor, ... along the axis, so the input for
+    # Polyphase split: phase p holds input px p, p + factor, ... along the axis, so the input for
     # tap index i is the run phases[i % factor][i // factor : ... + n_out]. Along the last
     # (contiguous) axis, strided reads are slow, so each phase is copied once up front; along
     # other axes the strided views already read whole contiguous rows.
@@ -159,6 +176,22 @@ def _decimate_axis(padded: np.ndarray, axis: int, pad: int, n_out: int, sigma: f
         np.multiply(phases[p][q : q + n_out], w, out=tmp)
         out += tmp
     return np.moveaxis(out, 0, axis)
+
+
+def _sample_tiles(padded, pad: int, xs, ys, h: int, w: int, sigma: float, factor: float):
+    """Anti-aliased (T, h, w) tiles at any (uncropped) output positions, by dense matmuls.
+
+    `padded` is the input image padded by `pad` = `gaussian_radius(sigma)` px on every side.
+    """
+    ly, Wy = gaussian_weights_batch(ys, h, sigma, factor)
+    lx, Wx = gaussian_weights_batch(xs, w, sigma, factor)
+    py, px = ly + pad, lx + pad
+    Hp, Wp = padded.shape
+    # Guaranteed for tiles within the output grid (pad == truncation radius); keep as a safety net
+    # because negative numpy slice starts would silently wrap around.
+    assert py >= 0 and px >= 0 and py + Wy.shape[2] <= Hp and px + Wx.shape[2] <= Wp
+    window = padded[py : py + Wy.shape[2], px : px + Wx.shape[2]]
+    return Wy @ window @ Wx.transpose(0, 2, 1)  # (T, h, Ky) @ (Ky, Kx) @ (T, Kx, w)
 
 
 @lru_cache(maxsize=16)
@@ -200,34 +233,37 @@ def gaussian_filter_fft(images: np.ndarray, sigma: float, truncate: float = 4.0)
 
 @dataclass
 class PreparedImage:
-    """A single Van Hateren image, preprocessed and ready for (sub-pixel) sampling.
+    """A single image, preprocessed and ready for (sub-pixel) sampling.
 
-    Holds only numpy arrays and scalars (no file handles), so it is cheap to cache, pickle, or send
-    to a DataLoader worker. Create one with `Retina.prepare(native)`.
+    Holds only numpy arrays and scalars (no file handles), so it is cheap to cache,
+    pickle, or send to a DataLoader worker. Create one with `Retina.prepare(image,
+    px_per_degree)`.
 
-    All public coordinates are in the cropped output frame, i.e. the same frame as the array
-    returned by `image()` / `Retina.__call__`. Tiles may extend into the cropped-away
-    border (useful for eye-movement trajectories near the edge), but every sample must stay
-    within the uncropped output grid; otherwise a ValueError is raised.
+    All public coordinates are in the cropped output frame, i.e. the same frame as
+    the array returned by `image()` / `Retina.__call__`. Tiles may extend into the
+    cropped-away border (useful for eye-movement trajectories near the edge),
+    but every sample must stay within the uncropped output grid; otherwise a
+    ValueError is raised. Use `to_output` to convert positions in the input image to
+    this frame.
 
     Attributes:
-        native_padded: native float32 image, reflect-padded by `pad` px on every side.
-        pad: native padding width (= Gaussian truncation radius).
+        padded: input float32 image, reflect-padded by `pad` px on every side.
+        pad: padding width in input px (= Gaussian truncation radius).
         blurred: (H_out, W_out) uncropped anti-aliased image on the integer output grid.
         local_mean, local_std: (H_out, W_out) LCN fields, or None if LCN is disabled.
-        sigma: anti-aliasing σ in native px.
-        factor: downsampling factor.
+        sigma: anti-aliasing σ in input px.
+        factor: input px per output px; an int if it is a whole number.
         crop: crop_border, in output px.
         clip: (low, high) clipping bounds applied last (either may be None).
     """
 
-    native_padded: np.ndarray
+    padded: np.ndarray
     pad: int
     blurred: np.ndarray
     local_mean: np.ndarray | None
     local_std: np.ndarray | None
     sigma: float
-    factor: int
+    factor: float
     crop: int
     clip: tuple[float | None, float | None]
 
@@ -241,6 +277,14 @@ class PreparedImage:
         """Shape of the cropped output image; equals `image().shape`."""
         H, W = self.full_shape
         return H - 2 * self.crop, W - 2 * self.crop
+
+    def to_output(self, coord):
+        """Convert input-image px coordinates (scalar or array; same for x and y) to this frame.
+
+        Input px n has its center at coordinate n, so the center of an image N px wide is at
+        (N - 1) / 2.
+        """
+        return (np.asarray(coord) - (self.factor - 1) / 2) / self.factor - self.crop
 
     def _finish(self, out: np.ndarray, m: np.ndarray | None, s: np.ndarray | None):
         """Apply LCN (given interpolated mean/std) and clipping."""
@@ -295,7 +339,7 @@ class PreparedImage:
         Returns:
             float32 array of shape (T, h, w).
 
-        All T tiles share one native window, so this is two batched matmuls. Cost grows with the
+        All T tiles share one input window, so this is two batched matmuls. Cost grows with the
         spread of the trajectory, so it is intended for tiles that are close to one another.
         """
         xs = np.atleast_1d(np.asarray(xs, dtype=np.float64)) + self.crop
@@ -306,16 +350,7 @@ class PreparedImage:
         self._check_bounds(ys, h, H, "y")
         self._check_bounds(xs, w, W, "x")
 
-        # Anti-aliased samples: (T, h, Ky) @ (Ky, Kx) @ (T, Kx, w)
-        ly, Wy = gaussian_weights_batch(ys, h, self.sigma, self.factor)
-        lx, Wx = gaussian_weights_batch(xs, w, self.sigma, self.factor)
-        py, px = ly + self.pad, lx + self.pad
-        Hp, Wp = self.native_padded.shape
-        # Guaranteed by the output-grid bounds check above (pad == truncation radius); keep as a
-        # safety net because negative numpy slice starts would silently wrap around.
-        assert py >= 0 and px >= 0 and py + Wy.shape[2] <= Hp and px + Wx.shape[2] <= Wp
-        tile = self.native_padded[py : py + Wy.shape[2], px : px + Wx.shape[2]]
-        out = Wy @ tile @ Wx.transpose(0, 2, 1)
+        out = _sample_tiles(self.padded, self.pad, xs, ys, h, w, self.sigma, self.factor)
 
         m = s = None
         if self.local_mean is not None:
@@ -330,27 +365,30 @@ class PreparedImage:
 
 
 class Retina:
-    """Retina/LGN-style front end that turns native-resolution images into model inputs for a
+    """Retina/LGN-style front end that turns images of any resolution into model inputs for a
     V1-like model.
 
     TODO this class does not do temporal filtering, only some approximate spatial whitening.
 
-    Each native image is blurred with an isotropic Gaussian anti-aliasing filter and decimated by
-    `downsample` (for a 1024×1536 Van Hateren image with the defaults: 512×768 at 2 arcmin/px),
-    optionally local-contrast normalized, clipped, and cropped. `retina(native)` returns that image
-    on the integer output grid. For sub-pixel sampling (e.g. simulating fixational eye movements),
-    use `retina.prepare(native)` and the returned `PreparedImage`'s `sample` / `sample_frames`
-    methods. See the module docstring for the coordinate conventions.
+    Each image is blurred with an isotropic Gaussian anti-aliasing filter and downsampled to
+    `px_per_degree` (for a 1024×1536 Van Hateren image at 60 px/deg and an output of 30 px/deg:
+    512×768), optionally local-contrast normalized, clipped, and cropped.
+    `retina(image, px_per_degree)` returns that image on the integer output grid. For sub-pixel
+    sampling (e.g. simulating fixational eye movements), use `retina.prepare(image, px_per_degree)`
+    and the returned `PreparedImage`'s `sample` / `sample_frames` methods. See the module docstring
+    for the coordinate conventions.
 
-    The input can be any 2-D float array at the native scale the parameters assume (1 arcmin/px
-    for Van Hateren), so the same retina can be applied to natural images and synthetic stimuli.
+    The input can be any 2-D float array with at least the output resolution, so the same retina can
+    be applied to natural images and synthetic stimuli.
 
     Args:
-        antialias_sigma: Standard deviation of the anti-aliasing Gaussian, in *native* pixels.
-            The default 1.0 strongly suppresses aliasing while keeping most of the passband;
-            values below ~0.85 trigger a warning because the response then starts to depend on
-            the sub-pixel offset.
-        downsample: Integer decimation factor from native to output pixels (default 2).
+        px_per_degree: *Output* resolution, in pixels per degree of visual angle. The resolution of
+            the input is a property of each image, so it is an argument of `prepare`.
+        antialias_sigma: Standard deviation of the anti-aliasing Gaussian, in *output* pixels, so
+            that the blur covers the same visual angle for every image. The default 0.5 strongly
+            suppresses aliasing while keeping most of the passband. `prepare` warns if this comes to
+            less than ~0.85 *input* px, because the response then starts to depend on the sub-pixel
+            offset.
         local_contrast_window: If set, apply local contrast normalization with a Gaussian blur
             'sigma' set to half this window size (in output px). This approximately z-scores each
             pixel based on local statistics per image. LCN is applied after the anti-aliasing
@@ -366,9 +404,9 @@ class Retina:
             reasonable.
         crop_border: Number of output pixels to crop from each side of the image. If None
             (default), crop ceil(2 * local_contrast_window) px when LCN is on (so the kept pixels
-            are free of LCN reflect-padding artifacts), else ceil(r / downsample) px where
-            r = ceil(4 * antialias_sigma) (so the kept pixels are free of anti-aliasing
-            reflect-padding artifacts). Pass 0 to disable cropping.
+            are free of LCN reflect-padding artifacts), else ceil(4 * antialias_sigma) px (so the
+            kept pixels are free of anti-aliasing reflect-padding artifacts). Pass 0 to disable
+            cropping.
 
         **Note: setting a large local_contrast_window can lead to extreme outliers after z-scoring,
         which can cause some issues. Example: a local region is zoomed in on overlapping tree
@@ -378,9 +416,10 @@ class Retina:
 
     Example (a 12×12 px glimpse jittered by a sub-pixel eye-movement trajectory):
 
-        >>> retina = Retina(local_contrast_window=8, clip=(-5, 5))
-        >>> img = retina.prepare(VanHateren("/data/datasets/vanhateren")[0])  # cache if reused
-        >>> H, W = img.shape                          # == retina(native).shape
+        >>> dataset = VanHateren("/data/datasets/vanhateren")
+        >>> retina = Retina(px_per_degree=30, local_contrast_window=8, clip=(-5, 5))
+        >>> img = retina.prepare(dataset[0], dataset.px_per_degree)  # cache if reused
+        >>> H, W = img.shape
         >>> xs = 100 + np.cumsum(np.random.randn(32) * 0.1)
         >>> ys = 200 + np.cumsum(np.random.randn(32) * 0.1)
         >>> frames = img.sample_frames(xs, ys, 12, 12)   # (32, 12, 12)
@@ -388,24 +427,19 @@ class Retina:
 
     def __init__(
         self,
-        antialias_sigma: float = 1.0,
-        downsample: int = 2,
+        px_per_degree: float,
+        antialias_sigma: float = 0.5,
         local_contrast_window: float | None = None,
         zscore_epsilon: float = 1e-3,
         clip: tuple[float | None, float | None] = (None, None),
         crop_border: int | None = None,
     ):
+        if px_per_degree <= 0:
+            raise ValueError("px_per_degree must be positive.")
         if antialias_sigma <= 0:
             raise ValueError("antialias_sigma must be positive.")
-        if antialias_sigma < MIN_RECOMMENDED_SIGMA:
-            warnings.warn(
-                f"antialias_sigma={antialias_sigma} < {MIN_RECOMMENDED_SIGMA}: the effective blur "
-                "will vary noticeably with the sub-pixel sampling offset."
-            )
+        self.px_per_degree = px_per_degree
         self.antialias_sigma = antialias_sigma
-        if int(downsample) != downsample or downsample < 1:
-            raise ValueError("downsample must be a positive integer.")
-        self.downsample = int(downsample)
         self.window = local_contrast_window
         self.zscore_epsilon = zscore_epsilon
         self.clip = clip
@@ -420,7 +454,7 @@ class Retina:
             return int(self._crop_border)
         if self.window is not None:
             return int(math.ceil(2 * self.window))
-        return int(math.ceil(gaussian_radius(self.antialias_sigma) / self.downsample))
+        return gaussian_radius(self.antialias_sigma)
 
     @crop_border.setter
     def crop_border(self, value: int | None):
@@ -432,8 +466,8 @@ class Retina:
         `crop_border` is stored as given (None means "use the default for the other settings").
         """
         return {
+            "px_per_degree": float(self.px_per_degree),
             "antialias_sigma": float(self.antialias_sigma),
-            "downsample": self.downsample,
             "local_contrast_window": None if self.window is None else float(self.window),
             "zscore_epsilon": float(self.zscore_epsilon),
             "clip": [None if c is None else float(c) for c in self.clip],
@@ -448,17 +482,32 @@ class Retina:
             d["clip"] = tuple(d["clip"])
         return cls(**d)
 
-    def prepare(self, native: np.ndarray) -> PreparedImage:
-        """Preprocess a native-resolution float image (any 2-D array) for (sub-pixel) sampling.
+    def prepare(self, image: np.ndarray, px_per_degree: float) -> PreparedImage:
+        """Preprocess a float image (any 2-D array) for (sub-pixel) sampling.
 
-        Rows/columns beyond a multiple of `downsample` are dropped. The result is cacheable.
+        `px_per_degree` is the resolution of `image`, which must be at least that of the output. The
+        result is cacheable.
         """
-        native = np.asarray(native, dtype=np.float32)
-        if native.ndim != 2:
-            raise ValueError("Expected a 2-D native image.")
-        f, sigma = self.downsample, self.antialias_sigma
-        H_out, W_out = native.shape[0] // f, native.shape[1] // f
-        native = native[: H_out * f, : W_out * f]
+        image = np.asarray(image, dtype=np.float32)
+        if image.ndim != 2:
+            raise ValueError("Expected a 2-D image.")
+        f = px_per_degree / self.px_per_degree
+        if abs(f - round(f)) < 1e-9:
+            f = round(f)  # don't let float division keep a whole factor off the fast path
+        if f < 1:
+            raise ValueError(
+                f"Image resolution ({px_per_degree} px/deg) is below the output resolution "
+                f"({self.px_per_degree} px/deg); upsampling is not supported."
+            )
+        sigma = self.antialias_sigma * f  # in input px
+        if sigma < MIN_RECOMMENDED_SIGMA:
+            warnings.warn(
+                f"antialias_sigma={self.antialias_sigma} output px is {sigma:.3g} input px, which "
+                f"is < {MIN_RECOMMENDED_SIGMA}: the effective blur will vary noticeably with the "
+                "sub-pixel sampling offset."
+            )
+        # The 1e-9 keeps float error from losing the last row/column when f divides the size.
+        H_out, W_out = (int(n / f + 1e-9) for n in image.shape)
         crop = self.crop_border
         if H_out - 2 * crop < 1 or W_out - 2 * crop < 1:
             raise ValueError(f"crop_border={crop} leaves no pixels of a {H_out}×{W_out} image.")
@@ -466,11 +515,14 @@ class Retina:
         # Reflect-pad by the Gaussian radius so every sample on the uncropped output grid has its
         # full kernel support. np.pad's "symmetric" is scipy.ndimage's "reflect" (c b a | a b c).
         pad = gaussian_radius(sigma)
-        padded = np.pad(native, pad, mode="symmetric")
+        padded = np.pad(image, pad, mode="symmetric")
 
-        # Integer-grid blur via the fast strided path: rows, then columns (all float32).
-        blurred = _decimate_axis(padded, 0, pad, H_out, sigma, f)
-        blurred = _decimate_axis(blurred, 1, pad, W_out, sigma, f)
+        # Integer-grid blur (all float32), via the fast strided path if the factor allows it.
+        if isinstance(f, int):
+            blurred = _decimate_axis(padded, 0, pad, H_out, sigma, f)
+            blurred = _decimate_axis(blurred, 1, pad, W_out, sigma, f)
+        else:
+            blurred = _sample_tiles(padded, pad, [0.0], [0.0], H_out, W_out, sigma, f)[0]
 
         local_mean = local_std = None
         if self.window is not None:
@@ -485,7 +537,7 @@ class Retina:
             local_std = np.sqrt(var)
 
         return PreparedImage(
-            native_padded=padded,
+            padded=padded,
             pad=pad,
             blurred=blurred,
             local_mean=local_mean,
@@ -496,11 +548,10 @@ class Retina:
             clip=tuple(self.clip),
         )
 
-    def __call__(self, native: np.ndarray) -> np.ndarray:
-        """Preprocessed, cropped image on the integer output grid.
+    def __call__(self, image: np.ndarray, px_per_degree: float) -> np.ndarray:
+        """Preprocessed, cropped float32 image on the integer output grid.
 
-        Returns a float32 array of shape (H // downsample - 2 * crop_border,
-        W // downsample - 2 * crop_border). Equal (up to float rounding) to
-        `self.prepare(native).sample(0, 0, *shape)`.
+        Equal (up to float rounding) to `p.sample(0, 0, *p.shape)` for
+        `p = self.prepare(image, px_per_degree)`.
         """
-        return self.prepare(native).image()
+        return self.prepare(image, px_per_degree).image()

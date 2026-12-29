@@ -13,20 +13,22 @@ if __name__ == "__main__":
     idx = np.random.randint(len(dataset))
     native = dataset[idx]
 
-    retina = Retina(crop_border=0)
+    retina = Retina(px_per_degree=30, crop_border=0)
     plt.subplot(2, 2, 1)
-    plt.imshow(retina(native)[100:200, 100:200], cmap="gray", vmin=0, vmax=1)
+    plt.imshow(retina(native, dataset.px_per_degree)[100:200, 100:200], cmap="gray", vmin=0, vmax=1)
     plt.axis("off")
 
     for i, window in enumerate([1, 4, 16]):
         retina.window = window
         plt.subplot(2, 2, i + 2)
-        plt.imshow(retina(native)[100:200, 100:200], cmap="gray", vmin=-3, vmax=3)
+        plt.imshow(
+            retina(native, dataset.px_per_degree)[100:200, 100:200], cmap="gray", vmin=-3, vmax=3
+        )
         plt.axis("off")
 
     plt.show()
 
-    retina = Retina(local_contrast_window=8, clip=(-3, 3), crop_border=32)
+    retina = Retina(px_per_degree=30, local_contrast_window=8, clip=(-3, 3), crop_border=32)
     n_images_statistics = 25
     epsilons = np.logspace(-5, 0, 6)
     quantiles = [0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99]
@@ -35,7 +37,7 @@ if __name__ == "__main__":
         retina.zscore_epsilon = eps
         px_values = []
         for j in range(n_images_statistics):
-            img = retina(dataset[j])
+            img = retina(dataset[j], dataset.px_per_degree)
             px_values.append(img.flatten()[::10])
             statistics[i, -2] = min(statistics[i, -2], np.min(img.flatten()))
             statistics[i, -1] = max(statistics[i, -1], np.max(img.flatten()))

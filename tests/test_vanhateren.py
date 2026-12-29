@@ -33,6 +33,7 @@ class TestVanHateren(unittest.TestCase):
             raws = write_fake_images(self.tmpdir, 2, mode=mode)
             ds = VanHateren(self.tmpdir, mode=mode)
             self.assertEqual(len(ds), 2)
+            self.assertEqual(ds.px_per_degree, 60)
             for i in range(2):
                 img = ds[i]
                 self.assertEqual(img.shape, NATIVE_SHAPE)

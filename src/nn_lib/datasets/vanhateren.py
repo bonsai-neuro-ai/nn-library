@@ -1,4 +1,4 @@
-"""Van Hateren natural images, loaded at native resolution (1 arcmin/px).
+"""Van Hateren natural images, loaded at native resolution (1 arcmin/px = 60 px/deg).
 
 This module only reads images. Retina/LGN-style preprocessing (anti-aliasing, decimation, local
 contrast normalization, sub-pixel sampling for eye movements) lives in `nn_lib.models.retina`, so
@@ -22,12 +22,14 @@ class VanHateren(Dataset):
 
     `dataset[i]` returns raw image i as a float32 (1024, 1536) array at 1 arcmin/px, scaled so
     values are approximately in [0, 1]. Pass it through a `nn_lib.models.retina.Retina` to get
-    model inputs.
+    model inputs, along with `VanHateren.px_per_degree`, the resolution of the images.
 
     Args:
         root_dir: Root directory containing the Van Hateren images.
         mode: Which set of images to load, either "iml" (linearized) or "imc" (calibrated).
     """
+
+    px_per_degree = 60
 
     def __init__(self, root_dir: str | Path, mode: Literal["iml", "imc"] = "iml"):
         self.image_dir = Path(root_dir) / f"vanhateren_{mode}"
